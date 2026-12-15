@@ -9,6 +9,7 @@ terraform {
     digitalocean = { source = "digitalocean/digitalocean", version = "~> 2.43" }
     cloudflare   = { source = "cloudflare/cloudflare", version = "~> 5.28" }
     time         = { source = "hashicorp/time", version = "~> 0.12" }
+    random       = { source = "hashicorp/random", version = "~> 3.7" }
   }
 
   backend "s3" {
@@ -55,17 +56,27 @@ variable "cloudflare_account_id" {
   sensitive = true
 }
 
-variable "internal_task_token" {
-  type      = string
-  sensitive = true
-}
-
 provider "digitalocean" {
   token = var.do_token
 }
 
 provider "cloudflare" {
   api_token = var.cloudflare_api_token
+}
+
+# ── App secrets ───────────────────────────────────────────────────────────────
+# Generated here rather than held as CI secrets. The app pipeline reads them
+# from state and substitutes them into the platform spec, so they must stay
+# plain alphanumerics: no character that render-spec.sh or YAML would mangle.
+
+resource "random_password" "jwt_secret" {
+  length  = 48
+  special = false
+}
+
+resource "random_password" "internal_task_token" {
+  length  = 48
+  special = false
 }
 
 # ── Data ──────────────────────────────────────────────────────────────────────
@@ -153,7 +164,7 @@ module "scheduler" {
   env                 = local.env
   account_id          = var.cloudflare_account_id
   api_origin          = data.digitalocean_app.war.default_ingress
-  internal_task_token = var.internal_task_token
+  internal_task_token = random_password.internal_task_token.result
 }
 
 # Adopts the existing cron schedule under the cron trigger's new address in
@@ -177,6 +188,17 @@ output "public_base_url" {
 
 output "media_bucket" {
   value = module.storage.media_bucket
+}
+
+# Read by the app pipeline's deploy jobs.
+output "jwt_secret" {
+  value     = random_password.jwt_secret.result
+  sensitive = true
+}
+
+output "internal_task_token" {
+  value     = random_password.internal_task_token.result
+  sensitive = true
 }
 
 

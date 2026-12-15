@@ -65,7 +65,8 @@ fails_naming_empty_var() {
     [ ! -e "$dir/output" ]
 }
 
-# The variables .github/workflows/app.yml sets in its "Render app spec" steps.
+# The variables the "Render app spec" steps of .github/workflows/app.yml set,
+# JWT_SECRET and INTERNAL_TASK_TOKEN through with-app-secrets.sh.
 # Keep in sync with that workflow.
 app_variables='CLOUDFLARE_ACCOUNT_ID FACEBOOK_CLIENT_ID FACEBOOK_CLIENT_SECRET GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET IMAGE_TAG INTERNAL_TASK_TOKEN JWT_SECRET MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY TWITTER_CLIENT_ID TWITTER_CLIENT_SECRET YOUTUBE_API_KEY'
 

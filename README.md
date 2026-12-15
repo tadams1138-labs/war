@@ -242,7 +242,7 @@ runs on changes under `.github/workflows/`. A manual run forces every check:
 | `platform/` | App Platform specs (`staging.yaml`, `production.yaml`): the source of truth for service configuration after bootstrap, applied by the deploy pipeline and not owned by Terraform |
 | `edge/` | Cloudflare Workers for the default UI, media and scheduled tasks |
 | `bootstrap/` | The placeholder container image the app is first created with |
-| `scripts/` | `smoke-test.sh`, `render-spec.sh` (with `render-spec.test.sh`) and `prune-registry.sh` (with `prune-registry.test.sh`) |
+| `scripts/` | `smoke-test.sh`, `render-spec.sh` (with `render-spec.test.sh`), `with-app-secrets.sh` (with `with-app-secrets.test.sh`) and `prune-registry.sh` (with `prune-registry.test.sh`) |
 | `specs/` | Gherkin feature files for infrastructure behaviour |
 
 ### Environments
@@ -357,18 +357,27 @@ Deployment is two-stage:
    variables from then on.
 
 The module sets `ignore_changes = [spec]`, so image tags change on every deploy without a
-Terraform apply and secrets are substituted at deploy time without entering state.
+Terraform apply, and secrets are substituted at deploy time without entering the app spec
+Terraform manages. `JWT_SECRET` and `INTERNAL_TASK_TOKEN` are the exception to "secrets
+come from GitHub": each environment root generates them (`random_password`, 48 letters and
+digits) and exposes them as sensitive outputs, so they live in that root's state.
 
 To apply the spec to a running app (every placeholder in the template must be set in the
 environment; the script fails naming any that is empty):
 
 ```bash
-IMAGE_TAG=<war-api tree hash> war-infra/scripts/render-spec.sh war-infra/platform/staging.yaml /tmp/app.yaml
+terraform -chdir=war-infra/terraform/envs/staging init
+IMAGE_TAG=<war-api tree hash> war-infra/scripts/with-app-secrets.sh war-infra/terraform/envs/staging \
+  war-infra/scripts/render-spec.sh war-infra/platform/staging.yaml /tmp/app.yaml
 doctl apps update <app-id> --spec /tmp/app.yaml --wait
 ```
 
 `render-spec.sh` derives its placeholder list from the template; its test is
-`bash war-infra/scripts/render-spec.test.sh`. The image tag is the git tree hash of
+`bash war-infra/scripts/render-spec.test.sh`. `with-app-secrets.sh` reads `jwt_secret` and
+`internal_task_token` from the given root's outputs, masks them in the Actions log, and runs
+the command with them as `JWT_SECRET` and `INTERNAL_TASK_TOKEN`; it fails naming the output
+when one is missing, which means the infra pipeline has not applied that environment yet.
+Its test is `bash war-infra/scripts/with-app-secrets.test.sh`. The image tag is the git tree hash of
 `war-api/` (`git rev-parse HEAD:war-api`).
 
 `app.yml` automates this (stage order: spec section 11.5). The API image is tagged with that
@@ -474,12 +483,21 @@ Required GitHub Actions secrets (per repository):
 | `CLOUDFLARE_API_TOKEN` | terraform | Cloudflare API access |
 | `TF_STATE_R2_SECRET_ACCESS_KEY` | terraform state backend only | Secret key of the R2 token for the `war-tfstate` bucket (its key ID is the `TF_STATE_R2_ACCESS_KEY_ID` variable) |
 | `R2_SECRET_ACCESS_KEY` | API config | R2 Object Read and Write secret key (its key ID is the `R2_ACCESS_KEY_ID` variable) |
-| `INTERNAL_TASK_TOKEN` | terraform scheduler, API config | Authorises internal endpoints |
-| `JWT_SECRET` | API config | Session token signing (substituted into the platform spec) |
 | `GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `TWITTER_CLIENT_SECRET` | API config | OAuth provider client secrets |
 | `YOUTUBE_API_KEY` | API config | YouTube Data API v3 metadata checks |
 | `DOCKERHUB_TOKEN` | API and bootstrap pipelines | Authenticated image pulls (avoids the anonymous rate limit on shared runners) |
 | `ALERT_EMAIL` | terraform | Monitoring alert recipient; must belong to a DigitalOcean team member. A secret, not a variable, so the public repository's logs never show it |
+
+`JWT_SECRET` (session token signing) and `INTERNAL_TASK_TOKEN` (authorises the internal
+endpoints; the scheduler Worker sends it) are not GitHub secrets. Terraform generates them
+per environment and the app deploy jobs read them from state. To rotate one, taint it and
+apply the infra pipeline, then run the app pipeline at once: the scheduler Worker gets the
+new token at apply, the API only at its next deploy. Rotating `JWT_SECRET` signs everyone
+out once.
+
+```bash
+terraform -chdir=war-infra/terraform/envs/staging apply -replace=random_password.jwt_secret
+```
 
 The `staging` and `production` GitHub Environments each carry `DO_APP_ID` and
 `PUBLIC_BASE_URL`; `production` has the required reviewer. Repository secrets and variables
