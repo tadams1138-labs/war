@@ -2,8 +2,15 @@
 #
 # State lives in R2 with lock files, and the per-environment
 # concurrency groups on the apply jobs below remain a second guard against two applies
-# colliding. A workflow_dispatch run validates and plans (shared, staging and
+# colliding. A pull request only validates: a plan needs the provider and state
+# secrets, which live in GitHub Environments that deploy only from master. A
+# workflow_dispatch run on master validates and plans (shared, staging and
 # production) only; applies need a push to master.
+#
+# Every job that reads a secret names an Environment (workflows.yml enforces
+# this): the plans and the staging apply run in `staging`, which has no
+# reviewer; the shared apply in `infra-shared` and the production apply in
+# `production`, which do.
 #
 # On a push, each plan job joins the concurrency group of its apply job. A newer
 # plan then evicts an older run's apply still waiting at an approval gate: if
@@ -11,8 +18,8 @@
 # so without this A's pending apply would never be evicted and approving it
 # would re-apply the reverted change. The plan and the apply of one run do not
 # deadlock: the apply starts only after the plan has finished, and a group holds
-# one running and one pending job. Off a push (pull request, dispatch) the group
-# is unique per run, so those plans queue behind nothing and evict nothing.
+# one running and one pending job. On a dispatch the group is unique per run, so
+# those plans queue behind nothing and evict nothing.
 #
 # The production approval gate is a required reviewer on the `production`
 # GitHub Environment, not a step in this file.
@@ -69,22 +76,19 @@ defaults:
   run:
     working-directory: war-infra
 
+# Variables only. The secrets are set per job, because a job reads Environment
+# secrets only when it names that Environment; validate names none and reads none.
 env:
   TF_VERSION: '1.17.2'
   TF_IN_AUTOMATION: 'true'
   TF_INPUT: '0'
 
-  # R2 credentials and endpoint for the S3-compatible state backend
+  # R2 key id and endpoint for the S3-compatible state backend
   AWS_ACCESS_KEY_ID: ${{ vars.TF_STATE_R2_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
   AWS_ENDPOINT_URL_S3: https://${{ vars.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
 
-  # Provider credentials
   TF_VAR_staging_app_id: ${{ vars.SHARED_DB_STAGING_APP_ID }}
   TF_VAR_production_app_id: ${{ vars.SHARED_DB_PRODUCTION_APP_ID }}
-  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
-  TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
-  TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
   TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
 
@@ -136,12 +140,19 @@ jobs:
   plan-shared:
     name: Plan → Shared
     needs: validate
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    environment: staging
     concurrency:
       group: ${{ github.event_name == 'push' && 'terraform-shared' || format('plan-shared-{0}', github.run_id) }}
       cancel-in-progress: false
     outputs:
       changes: ${{ steps.plan.outputs.changes }}
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
@@ -188,6 +199,11 @@ jobs:
     concurrency:
       group: terraform-shared
       cancel-in-progress: false
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
@@ -206,11 +222,17 @@ jobs:
     name: Plan → Staging
     needs: plan-shared
     runs-on: ubuntu-latest
+    environment: staging
     concurrency:
       group: ${{ github.event_name == 'push' && 'terraform-staging' || format('plan-staging-{0}', github.run_id) }}
       cancel-in-progress: false
     outputs:
       changes: ${{ steps.plan.outputs.changes }}
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
@@ -250,6 +272,11 @@ jobs:
     concurrency:
       group: terraform-staging
       cancel-in-progress: false
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
@@ -272,11 +299,19 @@ jobs:
     needs: [plan-staging, apply-shared, apply-staging]
     if: github.event_name != 'pull_request' && !cancelled() && needs.plan-staging.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.apply-shared.result) && contains(fromJSON('["success","skipped"]'), needs.apply-staging.result)
     runs-on: ubuntu-latest
+    # staging, not production: a plan changes nothing, so it must not wait for
+    # production's reviewer, who reads this plan before approving the apply.
+    environment: staging
     concurrency:
       group: ${{ github.event_name == 'push' && 'terraform-production' || format('plan-production-{0}', github.run_id) }}
       cancel-in-progress: false
     outputs:
       changes: ${{ steps.plan.outputs.changes }}
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
@@ -319,6 +354,11 @@ jobs:
     concurrency:
       group: terraform-production
       cancel-in-progress: false
+    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_do_token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
     steps:
       - uses: actions/checkout@v7
