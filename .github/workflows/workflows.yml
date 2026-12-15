@@ -1,6 +1,7 @@
 # Lints every workflow file with actionlint (syntax, expressions, and
-# shellcheck over inline `run:` blocks). Deploys nothing and needs no
-# credentials. Run locally with the command in AGENTS.md.
+# shellcheck over inline `run:` blocks), and checks that only jobs running in a
+# GitHub Environment read secrets. Deploys nothing and needs no credentials.
+# Run locally with the commands in AGENTS.md.
 
 name: Workflows
 
@@ -9,10 +10,12 @@ on:
     branches: [master]
     paths:
       - '.github/workflows/**'
+      - '.github/scripts/**'
   pull_request:
     branches: [master]
     paths:
       - '.github/workflows/**'
+      - '.github/scripts/**'
   workflow_dispatch:
 
 permissions:
@@ -29,3 +32,8 @@ jobs:
       - name: Lint workflows
         # The pinned image bundles shellcheck, so run: blocks are checked too.
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+      # Every secret lives in a GitHub Environment that deploys only from
+      # master, so a job that reads one must name its Environment.
+      - name: Secrets stay in Environment jobs
+        run: node --test .github/scripts/*.test.mjs

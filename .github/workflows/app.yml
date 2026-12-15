@@ -16,12 +16,19 @@
 # or the API image, and an API-only change never applies the UI root. Within an
 # environment the app job waits for the UI job, so the UI goes first.
 #
+# Every secret is a GitHub Environment secret, never a repository secret, and
+# only jobs that name an environment read one (workflows.yml enforces this).
+# The environments deploy only from master, so a workflow on any other branch,
+# a pull request's included, can read no secret. The jobs that run on pull
+# requests therefore use none: they pull from Docker Hub anonymously.
+# The README's "Secrets and configuration" lists which environment holds which.
+#
 # Per-environment GitHub Environment variables:
 #   DO_APP_ID          App Platform app id for that environment
 #   PUBLIC_BASE_URL    https://staging.war.tmad.dev | https://war.tmad.dev
 #                      (the UI Worker's domain is this host without the scheme)
 #
-# Repository secrets/variables (UI Terraform root) — same names infra.yml uses:
+# UI Terraform root — same names infra.yml uses:
 #   TF_STATE_R2_ACCESS_KEY_ID   variable; TF_STATE_R2_SECRET_ACCESS_KEY   secret (Terraform state)
 #   CLOUDFLARE_API_TOKEN   secret; CLOUDFLARE_ZONE_ID, CLOUDFLARE_ACCOUNT_ID   variables
 #
@@ -30,11 +37,10 @@
 # that root's state (with the TF_STATE_R2_* credentials above) through
 # war-infra/scripts/with-app-secrets.sh, which masks them in the log.
 #
-# Repository secrets/variables — substituted into
-# war-infra/platform/{env}.yaml by war-infra/scripts/render-spec.sh on every
-# deploy, same mechanism as ${IMAGE_TAG}:
+# Substituted into war-infra/platform/{env}.yaml by
+# war-infra/scripts/render-spec.sh on every deploy, same mechanism as ${IMAGE_TAG}:
 #   GOOGLE_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET, FACEBOOK_CLIENT_SECRET, TWITTER_CLIENT_SECRET   secrets
-#   YOUTUBE_API_KEY   per-environment secret (YouTube Data API v3)
+#   YOUTUBE_API_KEY   secret (YouTube Data API v3)
 #   GOOGLE_CLIENT_ID, MICROSOFT_CLIENT_ID, FACEBOOK_CLIENT_ID, TWITTER_CLIENT_ID   variables (not secrets)
 #   R2_ACCESS_KEY_ID   variable; R2_SECRET_ACCESS_KEY   secret (app object storage)
 #   CLOUDFLARE_ACCOUNT_ID   variable (R2 S3 endpoint)
@@ -182,11 +188,10 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16-alpine
-        # Authenticated pulls: shared runner IPs hit Docker Hub's anonymous rate limit.
-        credentials:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        # The ECR Public mirror of the Docker official image: this job runs on
+        # pull requests, so it has no Docker Hub credentials, and anonymous Docker
+        # Hub pulls from shared runner IPs hit its rate limit.
+        image: public.ecr.aws/docker/library/postgres:16-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -200,6 +205,10 @@ jobs:
 
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/war_test
+      # Testcontainers' S3 mock and Ryuk images are anonymous Docker Hub pulls.
+      # The runner is discarded after the job, so Ryuk's cleanup is not needed
+      # and skipping it is one pull fewer against the rate limit.
+      TESTCONTAINERS_RYUK_DISABLED: 'true'
 
     # Every `run:` below executes inside war-api/. Steps that take a path
     # argument (setup-node's cache lookup, upload-artifact) are unaffected by
@@ -220,19 +229,6 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
-
-      # Testcontainers pulls its images (S3 mock, Ryuk) from Docker Hub.
-      # Retried, then best effort: if Docker Hub's auth endpoint is down, pulls fall back to anonymous.
-      - name: Log in to Docker Hub
-        env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          for attempt in 1 2 3; do
-            echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin && exit 0
-            sleep $((attempt * 10))
-          done
-          echo "::warning::Docker Hub login failed after 3 attempts; continuing with anonymous pulls."
 
       - name: Lint
         run: npm run lint
@@ -478,6 +474,30 @@ jobs:
       - name: Test the UI Worker
         run: node --test war-infra/edge/*.test.mjs
 
+  # Proves on a pull request that war-api/'s Dockerfile builds, before the change
+  # can merge. It builds without pushing and uses no secret, so the Dockerfile's
+  # node base image is an anonymous Docker Hub pull.
+  build-api-image:
+    name: Build API image
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.api == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          # war-api/, not the repository root: the Dockerfile and the package
+          # files it COPYs are all relative to that directory.
+          context: war-api
+          push: false
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:pr
+          cache-from: type=gha
+
   # Waits for api-ci, because an image in the registry under a tree-hash tag is
   # a promise that this war-api/ tree passed CI: a later UI-only commit has the
   # same tree hash, skips api-ci, finds the tag and deploys it. The cost is no
@@ -486,19 +506,19 @@ jobs:
   # built now); api-ci failed or cancelled blocks the job. The tag is the git
   # tree hash of war-api/, so it only changes when war-api/ does; if that image
   # is already in the registry the build is skipped and only the tag is emitted.
-  # On pull requests it runs only when war-api/ changed, and builds without
-  # pushing, which proves the Dockerfile is sound before a change can merge.
-  # Off a pull request it is skipped when only the UI changed (app_deploy false):
-  # no API image is needed, and the deploy jobs accept a skipped result.
+  # It is skipped when only the UI changed (app_deploy false): no API image is
+  # needed, and the deploy jobs accept a skipped result. It runs in the staging
+  # Environment only to read the registry and Docker Hub secrets; staging has no
+  # reviewer, so it does not wait.
   ensure-api-image:
     name: Ensure API image
     needs: [changes, api-ci]
     if: >-
-      !cancelled() &&
-      ((github.event_name != 'pull_request' && needs.changes.outputs.app_deploy == 'true') ||
-       (github.event_name == 'pull_request' && needs.changes.outputs.api == 'true')) &&
+      github.event_name != 'pull_request' && !cancelled() &&
+      needs.changes.outputs.app_deploy == 'true' &&
       needs.api-ci.result != 'failure' && needs.api-ci.result != 'cancelled'
     runs-on: ubuntu-latest
+    environment: staging
     outputs:
       api_tag: ${{ steps.tag.outputs.api_tag }}
 
@@ -525,18 +545,15 @@ jobs:
           echo "::warning::Docker Hub login failed after 3 attempts; continuing with anonymous pulls."
 
       - name: Authenticate to DigitalOcean
-        if: github.event_name != 'pull_request'
         uses: digitalocean/action-doctl@3cb3953159719656269e044e0e24ca16dd2a690f # v2.5.2
         with:
           token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
 
       - name: Log in to container registry
-        if: github.event_name != 'pull_request'
         run: doctl registry login --expiry-seconds 1800
 
       - name: Check whether the image already exists
         id: inspect
-        if: github.event_name != 'pull_request'
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.api_tag }}
           API_CI_RESULT: ${{ needs.api-ci.result }}
@@ -555,8 +572,6 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # On pull requests the image is built but not pushed (the inspect step is
-      # skipped there, so its output is empty and the build runs).
       - name: Build and push
         if: steps.inspect.outputs.exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -564,7 +579,7 @@ jobs:
           # war-api/, not the repository root: the Dockerfile and the package
           # files it COPYs are all relative to that directory.
           context: war-api
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.api_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -865,7 +880,8 @@ jobs:
   # registry read-only for a few minutes, so an image push that overlaps it
   # fails visibly; rerun the failed job. It deliberately shares no concurrency
   # group with ensure-api-image: a pending prune must never evict a pending
-  # build (see the 9404ffe note on the deploy jobs). No GitHub Environment, so
+  # build (see the 9404ffe note on the deploy jobs). It runs in the staging
+  # Environment, which has no reviewer, only to read the DigitalOcean token, so
   # it does not wait for a second approval.
   prune-api-images:
     name: Prune old API images
@@ -874,6 +890,7 @@ jobs:
       github.event_name != 'pull_request' && !cancelled() &&
       needs.deploy-app-production.result == 'success'
     runs-on: ubuntu-latest
+    environment: staging
     concurrency:
       group: prune-api-images
       cancel-in-progress: false

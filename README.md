@@ -226,7 +226,7 @@ operation (`terraform state mv`, imports, provider upgrades).
 |---|---|
 | `app.yml` | API and default UI: change-detected CI, API image build, a single UI build, then independent API and UI deploys to staging and (after approval) production |
 | `infra.yml` | Terraform validate, plan and gated apply (shared, staging, production) |
-| `workflows.yml` | actionlint (with shellcheck) over every workflow file |
+| `workflows.yml` | actionlint (with shellcheck) over every workflow file, and the check that only jobs running in a GitHub Environment read secrets |
 | `push-bootstrap-image.yml` | Manual one-off publish of the placeholder image Terraform's initial app spec points at |
 
 Path filters decide what runs (the stage order is in spec section 11.5). The deploy-script
@@ -475,18 +475,54 @@ Automatic retries remain planned
 
 ### Secrets and configuration
 
-Required GitHub Actions secrets (per repository):
+Every GitHub Actions secret is an **environment** secret; there are no repository
+secrets. The `staging`, `infra-shared` and `production` environments accept deployments
+from `master` only, so a workflow on any other branch, a pull request's included, can read
+no secret. A job reads a secret only if it names the environment that holds it:
 
-| Secret | Used by | Purpose |
-|---|---|---|
-| `DIGITALOCEAN_ACCESS_TOKEN` | terraform, doctl | DigitalOcean API access. Also set in the `infra-shared`, `staging` and `production` environments, which override the repository copy; rotate all four together (below) |
-| `CLOUDFLARE_API_TOKEN` | terraform | Cloudflare API access |
-| `TF_STATE_R2_SECRET_ACCESS_KEY` | terraform state backend only | Secret key of the R2 token for the `war-tfstate` bucket (its key ID is the `TF_STATE_R2_ACCESS_KEY_ID` variable) |
-| `R2_SECRET_ACCESS_KEY` | API config | R2 Object Read and Write secret key (its key ID is the `R2_ACCESS_KEY_ID` variable) |
-| `GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `TWITTER_CLIENT_SECRET` | API config | OAuth provider client secrets |
-| `YOUTUBE_API_KEY` | API config | YouTube Data API v3 metadata checks |
-| `DOCKERHUB_TOKEN` | API and bootstrap pipelines | Authenticated image pulls (avoids the anonymous rate limit on shared runners) |
-| `ALERT_EMAIL` | terraform | Monitoring alert recipient; must belong to a DigitalOcean team member. A secret, not a variable, so the public repository's logs never show it |
+- `staging` (no reviewer): the three Terraform plans, the staging apply, the staging
+  deploys, `ensure-api-image`, `prune-api-images` and `push-bootstrap-image.yml`.
+- `infra-shared` (required reviewer): the shared apply.
+- `production` (required reviewer): the production apply and the production deploys.
+
+Pull requests run only the checks that need no secret (validate, tests, lint, the contract
+and type checks, an unpushed API image build); they pull from Docker Hub anonymously. The
+`workflows.yml` pipeline fails if a job without an `environment:` reads a secret other
+than `GITHUB_TOKEN` (`node --test .github/scripts/*.test.mjs`).
+
+| Secret | Environments | Used by | Purpose |
+|---|---|---|---|
+| `DIGITALOCEAN_ACCESS_TOKEN` | `infra-shared`, `staging`, `production` | terraform, doctl | DigitalOcean API access; rotating it is below |
+| `CLOUDFLARE_API_TOKEN` | `infra-shared`, `staging`, `production` | terraform | Cloudflare API access |
+| `TF_STATE_R2_SECRET_ACCESS_KEY` | `infra-shared`, `staging`, `production` | terraform state backend only | Secret key of the R2 token for the `war-tfstate` bucket (its key ID is the `TF_STATE_R2_ACCESS_KEY_ID` variable) |
+| `ALERT_EMAIL` | `infra-shared`, `staging`, `production` | terraform | Monitoring alert recipient; must belong to a DigitalOcean team member. A secret, not a variable, so the public repository's logs never show it |
+| `R2_SECRET_ACCESS_KEY` | `staging`, `production` | API config | R2 Object Read and Write secret key (its key ID is the `R2_ACCESS_KEY_ID` variable) |
+| `GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `TWITTER_CLIENT_SECRET` | `staging`, `production` | API config | OAuth provider client secrets |
+| `YOUTUBE_API_KEY` | `staging`, `production` | API config | YouTube Data API v3 metadata checks |
+| `DOCKERHUB_TOKEN` | `staging` | API image and bootstrap pipelines | Authenticated image pulls (avoids the anonymous rate limit on shared runners) |
+
+The production plan runs in `staging` so that it does not wait for a reviewer; that is
+why `staging` holds the Terraform secrets the production root needs.
+
+To set or rotate a secret, paste this function into PowerShell once, signed in to `gh` as
+yourself:
+
+```powershell
+function Set-WarSecret([string]$Name, [string[]]$Environments) {
+  $value = [System.Net.NetworkCredential]::new('', (Read-Host $Name -AsSecureString)).Password
+  if (-not $value) { throw "No value entered for $Name" }
+  $Environments | ForEach-Object { gh secret set $Name -R tadams1138-labs/war --env $_ --body $value }
+}
+```
+
+Then run it once per secret, with the secret's environments from the table above. It asks
+for the value once and stores it in each environment:
+
+```powershell
+Set-WarSecret CLOUDFLARE_API_TOKEN infra-shared, staging, production
+Set-WarSecret YOUTUBE_API_KEY staging, production
+Set-WarSecret DOCKERHUB_TOKEN staging
+```
 
 #### Rotating the DigitalOcean token
 
@@ -510,15 +546,11 @@ this operation`, and a token's scopes cannot be changed after it is created.
    When a `digitalocean_*` resource or a `doctl` command is added, add its scope group here.
    If a run fails with a 403, the error names the endpoint; add the scope for it here too.
 
-2. Paste this into PowerShell, signed in to `gh` as yourself, and enter the token when asked.
-   It stores the token in the repository and in each environment:
+2. With `Set-WarSecret` (above) loaded, run this and enter the token when asked. It stores
+   the token in each environment:
 
    ```powershell
-   & {
-     $t = [System.Net.NetworkCredential]::new('', (Read-Host 'DO token' -AsSecureString)).Password
-     gh secret set DIGITALOCEAN_ACCESS_TOKEN -R tadams1138-labs/war --body $t
-     'infra-shared', 'staging', 'production' | % { gh secret set DIGITALOCEAN_ACCESS_TOKEN -R tadams1138-labs/war --env $_ --body $t }
-   }
+   Set-WarSecret DIGITALOCEAN_ACCESS_TOKEN infra-shared, staging, production
    ```
 
 3. Delete the old token in the control panel, then rerun whatever failed.
@@ -535,13 +567,14 @@ terraform -chdir=war-infra/terraform/envs/staging apply -replace=random_password
 ```
 
 The `staging` and `production` GitHub Environments each carry `DO_APP_ID` and
-`PUBLIC_BASE_URL`; `production` has the required reviewer. Repository secrets and variables
-are also listed in the header of [`app.yml`](.github/workflows/app.yml).
+`PUBLIC_BASE_URL`; `infra-shared` and `production` have the required reviewer. The app
+pipeline's secrets and variables are also listed in the header of
+[`app.yml`](.github/workflows/app.yml).
 
 For video attachments, enable **YouTube Data API v3** in a Google Cloud project and create
 an API key under **APIs & Services → Credentials**. Restrict the key to YouTube Data API v3.
-Store it as the repository secret `YOUTUBE_API_KEY`, shared by both environments like the
-other secrets above; the app pipeline injects it into the API as an encrypted runtime variable.
+Store it as the `YOUTUBE_API_KEY` secret in the `staging` and `production` environments
+(above); the app pipeline injects it into the API as an encrypted runtime variable.
 For local development, set the same environment variable before starting the API. The key
 is optional at boot, but YouTube attachments return a configuration error when it is absent.
 Vimeo attachments use public oEmbed metadata and need no key.
@@ -560,7 +593,11 @@ Required GitHub Actions variables:
 | `GOOGLE_CLIENT_ID`, `MICROSOFT_CLIENT_ID`, `FACEBOOK_CLIENT_ID`, `TWITTER_CLIENT_ID` | API config | OAuth provider client IDs |
 | `DO_APP_ID` | app pipeline | App Platform app ID, set once per GitHub environment (staging, production) from Terraform's `app_id` output |
 | `PUBLIC_BASE_URL` | app pipeline, API config | The environment's public URL (`https://staging.war.tmad.dev` or `https://war.tmad.dev`), set per GitHub environment |
-| `DOCKERHUB_USERNAME` | API and bootstrap pipelines | Docker Hub account that owns `DOCKERHUB_TOKEN` |
+| `DOCKERHUB_USERNAME` | API image and bootstrap pipelines | Docker Hub account that owns `DOCKERHUB_TOKEN` |
+| `SHARED_DB_STAGING_APP_ID`, `SHARED_DB_PRODUCTION_APP_ID` | terraform (`shared/`) | The App Platform app ids the shared database firewall admits |
+
+These are repository variables: none is secret, and none differs per environment except
+`DO_APP_ID` and `PUBLIC_BASE_URL`, which are environment variables.
 
 ### Rate limiting
 
@@ -641,7 +678,8 @@ Rules not visible in code, each learned through production incidents:
    - Fetching the URI through `doctl` keeps the password out of shell history and
      transcripts. Success prints `Granted admin to voter <id>`.
 4. **GitHub Environments** `staging`, `production` and `infra-shared` exist with their
-   reviewers (see constraint 5 above).
+   reviewers (see constraint 5 above), each limited to deployments from `master`, and hold
+   the secrets listed under [Secrets and configuration](#secrets-and-configuration).
 
 ### Smoke tests
 
@@ -668,8 +706,8 @@ domain. Terraform also declares these DigitalOcean alerts:
   14 days. The endpoint is described under Scheduled tasks.
 
 All new alerts email `ALERT_EMAIL`. Before running the infrastructure workflow, set
-`ALERT_EMAIL` as a **GitHub repository secret** to an email address on the DigitalOcean
-team; Terraform marks it sensitive, so plans redact it too. Check the workflow's `DIGITALOCEAN_ACCESS_TOKEN` has monitoring and uptime read,
+`ALERT_EMAIL` as a **GitHub environment secret** in `infra-shared`, `staging` and
+`production` to an email address on the DigitalOcean team; Terraform marks it sensitive, so plans redact it too. Check the workflow's `DIGITALOCEAN_ACCESS_TOKEN` has monitoring and uptime read,
 create, update and delete permissions; the local doctl token previously returned 403 on
 `GET /v2/monitoring/alerts` and may need additional scopes.
 

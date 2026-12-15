@@ -111,6 +111,9 @@ every time.
 - lint (actionlint with shellcheck, via Docker): `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color`
   (on Git Bash for Windows, prefix with `MSYS_NO_PATHCONV=1`). Keep the tag in step with
   `.github/workflows/workflows.yml`.
+- secrets only in Environment jobs: `node --test .github/scripts/*.test.mjs`. Every secret is
+  an environment secret that only `master` can read, so a job that reads one must name its
+  `environment:`, and jobs that run on pull requests read none.
 
 These commands mirror the pipelines in `.github/workflows/`, so local runs match CI.
 
