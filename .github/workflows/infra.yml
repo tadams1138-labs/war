@@ -88,13 +88,6 @@ env:
   TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
   TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
 
-  # internal_task_token is the only application secret Terraform consumes
-  # (the scheduler module's Worker needs it to call the internal endpoint).
-  # The rest — JWT_SECRET, GOOGLE_CLIENT_ID/SECRET, etc. — are not Terraform
-  # inputs; they're substituted straight into platform/{env}.yaml by the
-  # app.yml's render-spec step.
-  TF_VAR_internal_task_token: ${{ secrets.INTERNAL_TASK_TOKEN }}
-
 jobs:
   validate:
     name: Validate
@@ -118,6 +111,9 @@ jobs:
 
       - name: Check monitoring configuration
         run: node --test scripts/monitoring.test.mjs
+
+      - name: Check generated app secrets
+        run: node --test scripts/app-secrets.test.mjs
 
       - name: Validate modules
         run: |

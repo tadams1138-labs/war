@@ -74,3 +74,4 @@ terraform.rc
 .nyc-unit/
 .nyc-merged/
 .nyc-acceptance-mapped/
+.claude/settings.local.json*
