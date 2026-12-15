@@ -479,7 +479,7 @@ Required GitHub Actions secrets (per repository):
 
 | Secret | Used by | Purpose |
 |---|---|---|
-| `DIGITALOCEAN_ACCESS_TOKEN` | terraform, doctl | DigitalOcean API access |
+| `DIGITALOCEAN_ACCESS_TOKEN` | terraform, doctl | DigitalOcean API access. Also set in the `infra-shared`, `staging` and `production` environments, which override the repository copy; rotate all four together (below) |
 | `CLOUDFLARE_API_TOKEN` | terraform | Cloudflare API access |
 | `TF_STATE_R2_SECRET_ACCESS_KEY` | terraform state backend only | Secret key of the R2 token for the `war-tfstate` bucket (its key ID is the `TF_STATE_R2_ACCESS_KEY_ID` variable) |
 | `R2_SECRET_ACCESS_KEY` | API config | R2 Object Read and Write secret key (its key ID is the `R2_ACCESS_KEY_ID` variable) |
@@ -487,6 +487,41 @@ Required GitHub Actions secrets (per repository):
 | `YOUTUBE_API_KEY` | API config | YouTube Data API v3 metadata checks |
 | `DOCKERHUB_TOKEN` | API and bootstrap pipelines | Authenticated image pulls (avoids the anonymous rate limit on shared runners) |
 | `ALERT_EMAIL` | terraform | Monitoring alert recipient; must belong to a DigitalOcean team member. A secret, not a variable, so the public repository's logs never show it |
+
+#### Rotating the DigitalOcean token
+
+DigitalOcean issues personal access tokens only from its control panel, so this is a manual
+step. A token missing a scope fails its run with `403 ... You are not authorized to perform
+this operation`, and a token's scopes cannot be changed after it is created.
+
+1. At https://cloud.digitalocean.com/account/api/tokens (in the team that owns War), click
+   **Generate New Token**. Pick an expiry and set a reminder before it. Choose **Custom
+   Scopes** and tick exactly these:
+
+   | Scope group | Tick | Needed by |
+   |---|---|---|
+   | `app` | `create`, `read`, `update`, `delete` | Terraform `digitalocean_app` (compute module) and `data "digitalocean_app"`; `doctl apps list`, `apps spec get` and `apps update` in the deploy and prune jobs |
+   | `database` | `create`, `read`, `update`, `delete`, `view_credentials` | Terraform `digitalocean_database_cluster`, `_firewall`, `_db`, `_user` and `_connection_pool`, and `data "digitalocean_database_cluster"`; `view_credentials` because Terraform reads the users' passwords and connection URIs |
+   | `registry` | `create`, `read`, `update`, `delete` | Terraform `digitalocean_container_registry`; `doctl registry login`, `repository list-tags` and `delete-tag`, and `garbage-collection get-active` and `start` |
+   | `monitoring` | `create`, `read`, `update`, `delete` | Terraform `digitalocean_monitor_alert` |
+   | `uptime` | `create`, `read`, `update`, `delete` | Terraform `digitalocean_uptime_check` and `digitalocean_uptime_alert` |
+   | `tag` | `create`, `read`, `delete` | Terraform tags on the shared database cluster (`tags = ["war", "shared"]` in `terraform/shared`) |
+
+   When a `digitalocean_*` resource or a `doctl` command is added, add its scope group here.
+   If a run fails with a 403, the error names the endpoint; add the scope for it here too.
+
+2. Paste this into PowerShell, signed in to `gh` as yourself, and enter the token when asked.
+   It stores the token in the repository and in each environment:
+
+   ```powershell
+   & {
+     $t = [System.Net.NetworkCredential]::new('', (Read-Host 'DO token' -AsSecureString)).Password
+     gh secret set DIGITALOCEAN_ACCESS_TOKEN -R tadams1138-labs/war --body $t
+     'infra-shared', 'staging', 'production' | % { gh secret set DIGITALOCEAN_ACCESS_TOKEN -R tadams1138-labs/war --env $_ --body $t }
+   }
+   ```
+
+3. Delete the old token in the control panel, then rerun whatever failed.
 
 `JWT_SECRET` (session token signing) and `INTERNAL_TASK_TOKEN` (authorises the internal
 endpoints; the scheduler Worker sends it) are not GitHub secrets. Terraform generates them
